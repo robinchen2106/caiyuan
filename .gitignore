@@ -4,6 +4,7 @@
 *.bak
 venv/
 static/uploads
+data/
 .venv/
 logs/
 nohup.out

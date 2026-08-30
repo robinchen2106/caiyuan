@@ -1,5 +1,11 @@
-from flask import Blueprint, jsonify, request, session, current_app
-from database import get_db
+from flask import Blueprint, jsonify, request, session, current_app, url_for
+from database import (
+    get_project_db as get_db,
+    get_project_upload_folder,
+    get_system_db,
+    project_file_path,
+    remove_project_file,
+)
 from utils import login_required, get_user_team_id, get_current_project_id, allowed_file, convert_to_progressive_jpeg, create_thumbnail
 from werkzeug.utils import secure_filename
 from datetime import datetime
@@ -133,9 +139,7 @@ def delete_group(group_id):
     
     # Delete image files
     for img in images:
-        filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], img['filename'])
-        if os.path.exists(filepath):
-            os.remove(filepath)
+        remove_project_file(project_id, img['filename'])
     
     # Delete records from database
     if team_id:
@@ -232,6 +236,10 @@ def get_notes():
                 img['thumbnail'] = '/'.join(parts)
             else:
                 img['thumbnail'] = 'thumb_' + path
+            img['url'] = url_for('project_media', project_id=project_id, filename=path)
+            img['thumbnail_url'] = url_for(
+                'project_media', project_id=project_id, filename=img['thumbnail']
+            )
             imgs.append(img)
         note['images'] = imgs
         notes.append(note)
@@ -294,6 +302,12 @@ def create_note():
                 # filename is relative path like "username/123_abc.jpg"
                 filename = chunk_file['filename']
                 original_filename = chunk_file.get('original_filename', 'image')
+                try:
+                    chunk_path = project_file_path(project_id, filename)
+                except ValueError:
+                    return jsonify({'error': 'Invalid uploaded file path'}), 400
+                if not os.path.isfile(chunk_path):
+                    return jsonify({'error': 'Uploaded file is missing'}), 400
                 
                 cursor.execute('''
                     INSERT INTO images (filename, original_filename, note_id, date, group_id, user_id, team_id, project_id)
@@ -318,7 +332,7 @@ def create_note():
                 if not username:
                     username = 'user_' + str(session.get('user_id', 'unknown'))
                 
-                user_folder = os.path.join(current_app.config['UPLOAD_FOLDER'], username)
+                user_folder = os.path.join(get_project_upload_folder(project_id), username)
                 os.makedirs(user_folder, exist_ok=True)
                 
                 # Filename without path
@@ -446,9 +460,7 @@ def update_note(note_id):
         
         images_to_delete = cursor.fetchall()
         for img in images_to_delete:
-            filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], img['filename'])
-            if os.path.exists(filepath):
-                os.remove(filepath)
+            remove_project_file(project_id, img['filename'])
         
         if keep_image_ids:
             placeholders = ','.join('?' * len(keep_image_ids))
@@ -465,6 +477,12 @@ def update_note(note_id):
             if chunk_file and 'filename' in chunk_file:
                 filename = chunk_file['filename']
                 original_filename = chunk_file.get('original_filename', 'image')
+                try:
+                    chunk_path = project_file_path(project_id, filename)
+                except ValueError:
+                    return jsonify({'error': 'Invalid uploaded file path'}), 400
+                if not os.path.isfile(chunk_path):
+                    return jsonify({'error': 'Uploaded file is missing'}), 400
                 
                 cursor.execute('''
                     INSERT INTO images (filename, original_filename, note_id, date, group_id, user_id, team_id, project_id)
@@ -483,7 +501,7 @@ def update_note(note_id):
                 if not current_username:
                     current_username = 'user_' + str(session.get('user_id', 'unknown'))
                 
-                user_folder = os.path.join(current_app.config['UPLOAD_FOLDER'], current_username)
+                user_folder = os.path.join(get_project_upload_folder(project_id), current_username)
                 os.makedirs(user_folder, exist_ok=True)
                 
                 # Filename without path
@@ -553,9 +571,7 @@ def delete_note(note_id):
     images = cursor.fetchall()
     
     for img in images:
-        filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], img['filename'])
-        if os.path.exists(filepath):
-            os.remove(filepath)
+        remove_project_file(project_id, img['filename'])
     
     cursor.execute('DELETE FROM images WHERE note_id = ? AND project_id = ?', (note_id, project_id))
     cursor.execute('DELETE FROM notes WHERE id = ? AND project_id = ?', (note_id, project_id))
@@ -589,15 +605,12 @@ def delete_note_image(note_id, image_id):
     image = cursor.fetchone()
     
     if image:
-        filepath = os.path.join(current_app.config['UPLOAD_FOLDER'], image['filename'])
-        if os.path.exists(filepath):
-            os.remove(filepath)
+        remove_project_file(project_id, image['filename'])
         
         cursor.execute('DELETE FROM images WHERE id = ? AND project_id = ?', (image_id, project_id))
         conn.commit()
         current_app.logger.info(f'User {session.get("user_id")} deleted image {image_id} from note {note_id}')
     
-    conn.close()
     return jsonify({'message': '图片删除成功'})
 
 
@@ -607,7 +620,7 @@ def delete_note_image(note_id, image_id):
 @login_required
 def get_projects_for_user():
     """Get all projects and mark current project"""
-    conn = get_db()
+    conn = get_system_db()
     cursor = conn.cursor()
     current_project_id = get_current_project_id()
 
@@ -628,7 +641,7 @@ def switch_project():
     if not project_id:
         return jsonify({'error': '项目ID不能为空'}), 400
 
-    conn = get_db()
+    conn = get_system_db()
     cursor = conn.cursor()
     cursor.execute('SELECT id, name FROM projects WHERE id = ?', (project_id,))
     project = cursor.fetchone()
@@ -650,7 +663,7 @@ def switch_project():
 @login_required
 def get_user_info():
     """Get current user info"""
-    conn = get_db()
+    conn = get_system_db()
     cursor = conn.cursor()
     current_project_id = get_current_project_id()
     cursor.execute('''
@@ -662,7 +675,6 @@ def get_user_info():
         WHERE u.id = ?
     ''', (current_project_id, session['user_id']))
     user = cursor.fetchone()
-    conn.close()
     
     if user:
         return jsonify(dict(user))

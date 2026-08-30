@@ -1,6 +1,12 @@
 from flask import Blueprint, jsonify, request, session, current_app
-from database import get_db
+from database import close_project_db, ensure_project_storage, get_project_db, get_project_paths, get_system_db
 from utils import admin_required, login_required
+import os
+import shutil
+import uuid
+
+# Admin/account data lives in the central database.
+get_db = get_system_db
 
 admin_bp = Blueprint('admin', __name__)
 
@@ -8,7 +14,7 @@ admin_bp = Blueprint('admin', __name__)
 @admin_required
 def get_all_users():
     """Get all users (admin only)"""
-    conn = get_db()
+    conn = get_system_db()
     cursor = conn.cursor()
     cursor.execute('''
         SELECT u.id, u.username, u.role, u.status, u.team_id, u.created_at,
@@ -94,14 +100,13 @@ def assign_user_team(user_id):
     # Update user's team
     cursor.execute('UPDATE users SET team_id = ? WHERE id = ?', (team_id, user_id))
     
-    # Migrate user's existing groups to the new team
-    cursor.execute('UPDATE groups SET team_id = ? WHERE user_id = ?', (team_id, user_id))
-    
-    # Migrate user's existing notes to the new team
-    cursor.execute('UPDATE notes SET team_id = ? WHERE user_id = ?', (team_id, user_id))
-    
-    # Migrate user's existing images to the new team
-    cursor.execute('UPDATE images SET team_id = ? WHERE user_id = ?', (team_id, user_id))
+    # Migrate the user's records in every independent project database.
+    for project in cursor.execute('SELECT id FROM projects ORDER BY id').fetchall():
+        project_conn = get_project_db(project['id'])
+        project_conn.execute('UPDATE groups SET team_id = ? WHERE user_id = ?', (team_id, user_id))
+        project_conn.execute('UPDATE notes SET team_id = ? WHERE user_id = ?', (team_id, user_id))
+        project_conn.execute('UPDATE images SET team_id = ? WHERE user_id = ?', (team_id, user_id))
+        project_conn.commit()
     
     conn.commit()
     
@@ -192,6 +197,15 @@ def delete_user_team(team_id):
     
     # Remove team association from users
     cursor.execute('UPDATE users SET team_id = NULL WHERE team_id = ?', (team_id,))
+
+    # Clear the same association in each project database so records do not
+    # remain tied to a deleted team.
+    for project in cursor.execute('SELECT id FROM projects ORDER BY id').fetchall():
+        project_conn = get_project_db(project['id'])
+        project_conn.execute('UPDATE groups SET team_id = NULL WHERE team_id = ?', (team_id,))
+        project_conn.execute('UPDATE notes SET team_id = NULL WHERE team_id = ?', (team_id,))
+        project_conn.execute('UPDATE images SET team_id = NULL WHERE team_id = ?', (team_id,))
+        project_conn.commit()
     
     # Delete the team
     cursor.execute('DELETE FROM user_teams WHERE id = ?', (team_id,))
@@ -204,19 +218,18 @@ def delete_user_team(team_id):
 @admin_required
 def get_projects():
     """Get all projects (admin only)"""
-    conn = get_db()
+    conn = get_system_db()
     cursor = conn.cursor()
-    cursor.execute('''
-        SELECT p.id, p.name, p.created_at,
-               COUNT(DISTINCT g.id) as group_count,
-               COUNT(DISTINCT n.id) as note_count
-        FROM projects p
-        LEFT JOIN groups g ON g.project_id = p.id
-        LEFT JOIN notes n ON n.project_id = p.id
-        GROUP BY p.id
-        ORDER BY p.created_at DESC
-    ''')
-    projects = [dict(row) for row in cursor.fetchall()]
+    projects = []
+    for row in cursor.execute(
+        'SELECT id, name, storage_key, status, created_at FROM projects ORDER BY created_at DESC'
+    ).fetchall():
+        project_conn = get_project_db(row['id'])
+        project = dict(row)
+        project['group_count'] = project_conn.execute('SELECT COUNT(*) FROM groups').fetchone()[0]
+        project['note_count'] = project_conn.execute('SELECT COUNT(*) FROM notes').fetchone()[0]
+        project['image_count'] = project_conn.execute('SELECT COUNT(*) FROM images').fetchone()[0]
+        projects.append(project)
     return jsonify(projects)
 
 
@@ -237,9 +250,24 @@ def create_project():
     if cursor.fetchone():
         return jsonify({'error': '项目名称已存在'}), 400
 
-    cursor.execute('INSERT INTO projects (name) VALUES (?)', (name,))
+    storage_key = uuid.uuid4().hex
+    cursor.execute(
+        "INSERT INTO projects (name, storage_key, status) VALUES (?, ?, 'active')",
+        (name, storage_key),
+    )
     conn.commit()
     project_id = cursor.lastrowid
+
+    project_root = os.path.join(current_app.config['PROJECTS_ROOT'], storage_key)
+    try:
+        ensure_project_storage(project_id)
+    except Exception as exc:
+        current_app.logger.error('Failed to initialize project storage %s: %s', project_id, exc)
+        cursor.execute('DELETE FROM projects WHERE id = ?', (project_id,))
+        conn.commit()
+        if os.path.isdir(project_root):
+            shutil.rmtree(project_root, ignore_errors=True)
+        return jsonify({'error': '项目存储初始化失败'}), 500
 
     return jsonify({'id': project_id, 'name': name, 'message': '项目创建成功'})
 
@@ -287,20 +315,35 @@ def delete_project(project_id):
     if total_projects <= 1:
         return jsonify({'error': '至少保留一个项目'}), 400
 
-    cursor.execute('SELECT COUNT(*) as count FROM groups WHERE project_id = ?', (project_id,))
-    group_count = cursor.fetchone()['count']
-    cursor.execute('SELECT COUNT(*) as count FROM notes WHERE project_id = ?', (project_id,))
-    note_count = cursor.fetchone()['count']
+    project_conn = get_project_db(project_id)
+    group_count = project_conn.execute('SELECT COUNT(*) as count FROM groups').fetchone()['count']
+    note_count = project_conn.execute('SELECT COUNT(*) as count FROM notes').fetchone()['count']
     if group_count > 0 or note_count > 0:
         return jsonify({'error': '该项目下仍有品类或笔记，无法删除'}), 400
 
-    cursor.execute('DELETE FROM projects WHERE id = ?', (project_id,))
+    paths = get_project_paths(project_id)
+    # Orphaned thumbnails/temporary files can remain after note deletion. The
+    # project is empty at this point, so removing the whole private storage
+    # tree is the only way to avoid leaving inaccessible data behind.
+
+    cursor.execute('SELECT id FROM projects WHERE id != ? ORDER BY id ASC LIMIT 1', (project_id,))
+    fallback_project = cursor.fetchone()
+    fallback_id = fallback_project['id'] if fallback_project else None
+
     cursor.execute('''
         UPDATE users
-        SET current_project_id = (SELECT id FROM projects ORDER BY id ASC LIMIT 1)
+        SET current_project_id = COALESCE(?, (SELECT id FROM projects ORDER BY id ASC LIMIT 1))
         WHERE current_project_id = ?
-    ''', (project_id,))
+    ''', (fallback_id, project_id))
+    cursor.execute('DELETE FROM projects WHERE id = ?', (project_id,))
     conn.commit()
+
+    if session.get('current_project_id') == project_id:
+        session['current_project_id'] = fallback_id
+
+    close_project_db(project_id)
+    if os.path.isdir(paths['root']):
+        shutil.rmtree(paths['root'])
 
     return jsonify({'message': '项目已删除'})
 

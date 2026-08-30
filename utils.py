@@ -120,11 +120,17 @@ def get_current_project_id():
     """Get current project id from session, fallback to default project '种植'."""
     project_id = session.get('current_project_id')
     if project_id:
-        return project_id
+        # A project may have been removed in another session. Do not keep a
+        # stale project id and let subsequent project-database access fail.
+        from database import get_system_db
+        conn = get_system_db()
+        if conn.execute('SELECT id FROM projects WHERE id = ?', (project_id,)).fetchone():
+            return project_id
+        session.pop('current_project_id', None)
 
     # Lazy import avoids circular imports between utils and database modules.
-    from database import get_db
-    conn = get_db()
+    from database import get_system_db
+    conn = get_system_db()
     cursor = conn.cursor()
     cursor.execute('SELECT id FROM projects WHERE name = ?', ('种植',))
     project = cursor.fetchone()

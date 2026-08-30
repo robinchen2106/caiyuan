@@ -852,10 +852,11 @@ function renderNotes(notes) {
             ? `<div class="note-card-images">
                 ${note.images.map(img => {
                 // Use thumbnail if available, otherwise fallback to original
-                const thumbSrc = img.thumbnail ? `/static/uploads/${img.thumbnail}` : `/static/uploads/${img.filename}`;
+                const imageSrc = img.url || `/media/${currentProjectId}/${img.filename}`;
+                const thumbSrc = img.thumbnail_url || imageSrc;
                 return `
-                    <div class="note-image-item" onclick="showImageModal('/static/uploads/${img.filename}', '${escapeHtml(img.original_filename)}')">
-                        <img src="${thumbSrc}" alt="${escapeHtml(img.original_filename)}" loading="lazy" onerror="this.onerror=null;this.src='/static/uploads/${img.filename}'">
+                    <div class="note-image-item" onclick="showImageModal('${imageSrc}', '${escapeHtml(img.original_filename)}')">
+                        <img src="${thumbSrc}" alt="${escapeHtml(img.original_filename)}" loading="lazy" onerror="this.onerror=null;this.src='${imageSrc}'">
                     </div>
                 `}).join('')}
                </div>`
@@ -924,11 +925,12 @@ function renderExistingImages(images) {
     container.innerHTML = images.map(img => {
         const isKept = editKeepImageIds.includes(img.id);
         // Use thumbnail if available, otherwise fallback to original
-        const thumbSrc = img.thumbnail ? `/static/uploads/${img.thumbnail}` : `/static/uploads/${img.filename}`;
+        const imageSrc = img.url || `/media/${currentProjectId}/${img.filename}`;
+        const thumbSrc = img.thumbnail_url || imageSrc;
 
         return `
             <div class="existing-image-item ${isKept ? '' : 'removed'}" data-id="${img.id}">
-                <img src="${thumbSrc}" alt="${escapeHtml(img.original_filename)}" loading="lazy" onerror="this.onerror=null;this.src='/static/uploads/${img.filename}'">
+                <img src="${thumbSrc}" alt="${escapeHtml(img.original_filename)}" loading="lazy" onerror="this.onerror=null;this.src='${imageSrc}'">
                 <button type="button" class="remove-btn" onclick="toggleExistingImage(${img.id})">${isKept ? '×' : '+'}</button>
             </div>
         `;

@@ -1,6 +1,6 @@
 from flask import Blueprint, render_template, request, redirect, url_for, session, flash, current_app, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
-from database import get_db
+from database import get_system_db
 from utils import login_required
 import sqlite3
 
@@ -30,7 +30,7 @@ def login():
         username = request.form.get('username')
         password = request.form.get('password')
         
-        conn = get_db()
+        conn = get_system_db()
         cursor = conn.cursor()
         cursor.execute('SELECT * FROM users WHERE username = ?', (username,))
         user = cursor.fetchone()
@@ -51,7 +51,12 @@ def login():
             session['role'] = user['role']
             session['team_id'] = user['team_id']
             default_project_id = get_default_project_id(cursor)
-            current_project_id = user['current_project_id'] if user['current_project_id'] else default_project_id
+            current_project_id = user['current_project_id']
+            if current_project_id:
+                cursor.execute('SELECT id FROM projects WHERE id = ?', (current_project_id,))
+                if not cursor.fetchone():
+                    current_project_id = None
+            current_project_id = current_project_id or default_project_id
             session['current_project_id'] = current_project_id
 
             if current_project_id and user['current_project_id'] != current_project_id:
@@ -83,7 +88,7 @@ def register():
             flash('两次密码不一致', 'error')
             return render_template('register.html')
         
-        conn = get_db()
+        conn = get_system_db()
         cursor = conn.cursor()
         
         try:
@@ -124,7 +129,7 @@ def change_password():
     if len(new_password) < 4:
         return jsonify({'error': '新密码至少需要4个字符'}), 400
     
-    conn = get_db()
+    conn = get_system_db()
     cursor = conn.cursor()
     cursor.execute('SELECT password_hash FROM users WHERE id = ?', (session['user_id'],))
     user = cursor.fetchone()

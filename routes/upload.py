@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify, request, session, current_app
-from utils import login_required, convert_to_progressive_jpeg, create_thumbnail
+from database import get_project_temp_folder, get_project_upload_folder
+from utils import login_required, get_current_project_id, convert_to_progressive_jpeg, create_thumbnail
 from werkzeug.utils import secure_filename
 from datetime import datetime
 import os
@@ -24,9 +25,20 @@ def upload_chunk():
 
     # Secure uuid to prevent directory traversal
     file_uuid = secure_filename(file_uuid)
+    if not file_uuid:
+        return jsonify({'error': 'Invalid upload id'}), 400
+    try:
+        chunk_index = int(chunk_index)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid chunk index'}), 400
+    if chunk_index < 0:
+        return jsonify({'error': 'Invalid chunk index'}), 400
     
     # Create temp directory for this file
-    temp_dir = os.path.join(current_app.config['UPLOAD_TEMP_FOLDER'], file_uuid)
+    project_id = get_current_project_id()
+    temp_dir = os.path.join(
+        get_project_temp_folder(project_id), f"{session['user_id']}_{file_uuid}"
+    )
     os.makedirs(temp_dir, exist_ok=True)
 
     # Save the chunk
@@ -40,7 +52,7 @@ def upload_chunk():
 @login_required
 def merge_chunks():
     """Merge uploaded chunks into a single file"""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     file_uuid = data.get('dzuuid')
     filename = data.get('filename')
     total_chunks = data.get('dztotalchunkcount')
@@ -50,8 +62,19 @@ def merge_chunks():
         
     file_uuid = secure_filename(file_uuid)
     filename = secure_filename(filename)
+    if not file_uuid or not filename:
+        return jsonify({'error': 'Invalid file metadata'}), 400
+    try:
+        total_chunks = int(total_chunks)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid chunk count'}), 400
+    if total_chunks <= 0:
+        return jsonify({'error': 'Invalid chunk count'}), 400
     
-    temp_dir = os.path.join(current_app.config['UPLOAD_TEMP_FOLDER'], file_uuid)
+    project_id = get_current_project_id()
+    temp_dir = os.path.join(
+        get_project_temp_folder(project_id), f"{session['user_id']}_{file_uuid}"
+    )
     if not os.path.exists(temp_dir):
         return jsonify({'error': 'Upload session not found'}), 404
         
@@ -65,7 +88,7 @@ def merge_chunks():
     if not current_username:
         current_username = 'user_' + str(session.get('user_id', 'unknown'))
     
-    user_folder = os.path.join(current_app.config['UPLOAD_FOLDER'], current_username)
+    user_folder = os.path.join(get_project_upload_folder(project_id), current_username)
     os.makedirs(user_folder, exist_ok=True)
     
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
