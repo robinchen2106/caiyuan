@@ -5,6 +5,7 @@
 venv/
 static/uploads
 data/
+data_*/
 .venv/
 logs/
 nohup.out
